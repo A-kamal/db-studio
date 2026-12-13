@@ -1,10 +1,11 @@
 name: Release desktop
 
 # Builds the Electron app for macOS, Windows and Linux. Every run keeps the installers as
-# workflow artifacts; with a version (from release.yml or by hand) they are also attached to the
-# GitHub release `v<version>`, together with the electron-updater manifests for Windows
-# (latest.yml) and Linux (latest-linux.yml). latest-mac.yml is not published: macOS auto-update
-# stays off until builds are signed, and the arm64 and x64 jobs would each write their own copy.
+# workflow artifacts; with a version (from release.yml or by hand) a final publish job attaches
+# them to the GitHub release `v<version>` only after every platform build succeeds, together with
+# the electron-updater manifests for Windows (latest.yml) and Linux (latest-linux.yml).
+# latest-mac.yml is not published: macOS auto-update stays off until builds are signed, and the
+# arm64 and x64 jobs would each write their own copy.
 
 on:
   workflow_call:
@@ -24,7 +25,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -98,25 +99,75 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: db-studio-desktop-${{ runner.os }}-${{ matrix.arch }}
+          overwrite: true
           path: |
             packages/desktop/release/*.dmg
             packages/desktop/release/*.zip
             packages/desktop/release/*.exe
             packages/desktop/release/*.AppImage
             packages/desktop/release/*.deb
+            packages/desktop/release/*.blockmap
+            packages/desktop/release/latest.yml
+            packages/desktop/release/latest-linux.yml
           if-no-files-found: error
 
+  publish:
+    name: Publish installers to release
+    needs: build
+    if: inputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          pattern: db-studio-desktop-*
+          merge-multiple: true
+
+      - name: Verify expected installers
+        run: |
+          missing=0
+          for file in \
+            db-studio-mac-arm64.dmg \
+            db-studio-mac-arm64.zip \
+            db-studio-mac-x64.dmg \
+            db-studio-mac-x64.zip \
+            db-studio-win-x64.exe \
+            db-studio-linux-amd64.deb \
+            db-studio-linux-x86_64.AppImage \
+            db-studio-mac-arm64.dmg.blockmap \
+            db-studio-mac-arm64.zip.blockmap \
+            db-studio-mac-x64.dmg.blockmap \
+            db-studio-mac-x64.zip.blockmap \
+            db-studio-win-x64.exe.blockmap \
+            latest.yml \
+            latest-linux.yml; do
+            if [ ! -f "artifacts/$file" ]; then
+              echo "::error::Missing expected release file: $file"
+              missing=1
+            fi
+          done
+          exit $missing
+
       - name: Upload to release
-        if: env.VERSION != ''
-        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
           shopt -s nullglob
-          cd packages/desktop/release
-          files=(*.dmg *.zip *.exe *.AppImage *.deb *.blockmap)
-          for manifest in latest.yml latest-linux.yml; do
-            if [ -f "$manifest" ]; then files+=("$manifest"); fi
-          done
+          files=(
+            artifacts/*.dmg
+            artifacts/*.zip
+            artifacts/*.exe
+            artifacts/*.AppImage
+            artifacts/*.deb
+            artifacts/*.blockmap
+            artifacts/latest.yml
+            artifacts/latest-linux.yml
+          )
           gh release upload "v$VERSION" "${files[@]}" --clobber
